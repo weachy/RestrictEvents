@@ -18,6 +18,10 @@ jobs:
       JOB_TYPE: BUILD
     steps:
       - uses: actions/checkout@v4
+      - name: SharedCacheCow tests
+        run: |
+          c++ -std=c++14 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer Tests/SharedCacheCowTests.cpp -o /tmp/re-cow-tests
+          /tmp/re-cow-tests
       - uses: actions/checkout@v4
         with:
           repository: acidanthera/MacKernelSDK

@@ -15,6 +15,7 @@
 
 #include "SoftwareUpdate.hpp"
 #include "vnode_types.hpp"
+#include "SharedCacheCow.hpp"
 
 extern "C" {
 #include <i386/cpuid.h>
@@ -141,8 +142,9 @@ struct RestrictEventsPolicy {
 					DBGLOG("rev", "patched unreadable disk case in DiskArbitrationAgent");
 					return;
 				}
-			} else if (UserPatcher::matchSharedCachePath(path)) {
-				// Model check and CPU name may exist in the same page in AppleSystemInfo.
+			} else if (getKernelVersion() < KernelVersion::BigSur && UserPatcher::matchSharedCachePath(path)) {
+				// macOS 10.15 and earlier only: macOS 11+ uses private COW pages via CpuNamePatcher
+				// to avoid corrupting compressed dyld_shared_cache blocks in the UBC.
 				if (needsMemPatch && getKernelVersion() >= KernelVersion::Yosemite) {
 					if (UNLIKELY(KernelPatcher::findAndReplace(const_cast<void *>(data), size, memFindPatch, sizeof(memFindPatch), memReplPatch, sizeof(memFindPatch)))) {
 						DBGLOG("rev", "patched model whitelist in AppleSystemInfo");
@@ -489,6 +491,7 @@ static RestrictEventsPolicy restrictEventsPolicy;
 
 void rerouteHvVmm(KernelPatcher &patcher);
 void reroutef16c(KernelPatcher &patcher);
+void initSharedCacheCow(KernelPatcher &patcher, const SharedCacheCow::Rule *rules, size_t ruleCount);
 
 PluginConfiguration ADDPR(config) {
 	xStringify(PRODUCT_NAME),
@@ -548,20 +551,51 @@ PluginConfiguration ADDPR(config) {
 				lilu.onPatcherLoadForce([](void *user, KernelPatcher &patcher) {
 					if ((lilu.getRunMode() & LiluAPI::RunningNormal) != 0) {
 						if (needsCpuNamePatch) RestrictEventsPolicy::calculatePatchedBrandString();
-						KernelPatcher::RouteRequest csRoute =
-						getKernelVersion() >= KernelVersion::BigSur ?
-						KernelPatcher::RouteRequest("_cs_validate_page", RestrictEventsPolicy::csValidatePageBigSur, orgCsValidateFunc) :
-						(getKernelVersion() >= KernelVersion::Sierra ?
-						 KernelPatcher::RouteRequest("_cs_validate_range", RestrictEventsPolicy::csValidateRangeSierra, orgCsValidateFunc) :
-						 KernelPatcher::RouteRequest("_cs_validate_page", RestrictEventsPolicy::csValidatePageMountainLion, orgCsValidateFunc));
-						if (getKernelVersion() < KernelVersion::Sierra) {
-							vnodePagerOpsKernel = reinterpret_cast<void *>(patcher.solveSymbol(KernelPatcher::KernelID, "_vnode_pager_ops"));
-							if (!vnodePagerOpsKernel)
-								SYSLOG("rev", "failed to solve _vnode_pager_ops");
+						bool installCsHook = true;
+						if (getKernelVersion() >= KernelVersion::BigSur) {
+							SharedCacheCow::Rule rules[SharedCacheCow::kMaxRules] {};
+							size_t ruleCount = 0;
+							if (needsCpuNamePatch) {
+								rules[ruleCount++] = {
+									reinterpret_cast<const uint8_t *>(cpuFindPatch), cpuFindSize,
+									cpuReplPatch, cpuReplSize, false
+								};
+								if (needsUnlockCoreCount) {
+									rules[ruleCount++] = {
+										findUnlockCoreCount, sizeof(findUnlockCoreCount),
+										replUnlockCoreCount, sizeof(replUnlockCoreCount), true
+									};
+								}
+							}
+							if (needsMemPatch) {
+								rules[ruleCount++] = {
+									reinterpret_cast<const uint8_t *>(memFindPatch), sizeof(memFindPatch),
+									reinterpret_cast<const uint8_t *>(memReplPatch), sizeof(memReplPatch), false
+								};
+							}
+							if (ruleCount > 0) {
+								initSharedCacheCow(patcher, rules, ruleCount);
+							}
+							// On macOS 11+, shared-cache AppleSystemInfo patches run via COW pages;
+							// only hook _cs_validate_page when standalone binary patches are active.
+							installCsHook = modelFindPatch != nullptr || enableDiskArbitrationPatching;
 						}
-						
-						if (!patcher.routeMultipleLong(KernelPatcher::KernelID, &csRoute, 1))
-							SYSLOG("rev", "failed to route cs validation pages");
+						if (installCsHook) {
+							KernelPatcher::RouteRequest csRoute =
+							getKernelVersion() >= KernelVersion::BigSur ?
+							KernelPatcher::RouteRequest("_cs_validate_page", RestrictEventsPolicy::csValidatePageBigSur, orgCsValidateFunc) :
+							(getKernelVersion() >= KernelVersion::Sierra ?
+							 KernelPatcher::RouteRequest("_cs_validate_range", RestrictEventsPolicy::csValidateRangeSierra, orgCsValidateFunc) :
+							 KernelPatcher::RouteRequest("_cs_validate_page", RestrictEventsPolicy::csValidatePageMountainLion, orgCsValidateFunc));
+							if (getKernelVersion() < KernelVersion::Sierra) {
+								vnodePagerOpsKernel = reinterpret_cast<void *>(patcher.solveSymbol(KernelPatcher::KernelID, "_vnode_pager_ops"));
+								if (!vnodePagerOpsKernel)
+									SYSLOG("rev", "failed to solve _vnode_pager_ops");
+							}
+
+							if (!patcher.routeMultipleLong(KernelPatcher::KernelID, &csRoute, 1))
+								SYSLOG("rev", "failed to route cs validation pages");
+						}
 					}
 					// Perform regardless of Normal vs Installer
 					if ((getKernelVersion() >= KernelVersion::Monterey ||
